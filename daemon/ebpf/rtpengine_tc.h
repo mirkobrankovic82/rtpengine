@@ -2,7 +2,11 @@
 #define RTPENGINE_TC_H
 
 #ifdef __BPF__
-#include <linux/types.h>
+/* -target bpf has no arch asm/types.h; vmlinux_stub.h provides the __u* types. */
+typedef __u8  uint8_t;
+typedef __u16 uint16_t;
+typedef __u32 uint32_t;
+typedef __u64 uint64_t;
 #else
 #include <stdint.h>
 #endif

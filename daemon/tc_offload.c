@@ -11,7 +11,7 @@
 
 #include "auxlib.h"
 #include "call.h"
-#include "log.h"
+#include "log_d.h"
 #include "main.h"
 #include "media_socket.h"
 #include "nft_rtpengine.h"
@@ -24,32 +24,23 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
-#include <bpf/bpf.h>
-#include <bpf/libbpf.h>
+#include "tc_bpf.h"
 #endif
 
 static bool tc_active;
 
 #ifdef RTPE_TC_IMPL
 
-/* Distinctive filter id so we do not collide with common handle=1 demos. */
-#define RTPE_TC_HANDLE    0x72740001
-#define RTPE_TC_PRIORITY  200
+struct tc_synced {
+	uint64_t packets;
+	uint64_t bytes;
+};
 
-static struct bpf_object *tc_obj;
-static int flows_fd = -1;
 static GArray *attached_ifs;
 static GHashTable *ifindex_cache; /* guint ipv4 -> gint ifindex */
 static mutex_t ifindex_lock = MUTEX_STATIC_INIT;
-
-static int libbpf_print(enum libbpf_print_level level, const char *fmt, va_list ap) {
-	if (level >= LIBBPF_DEBUG)
-		return 0;
-	char buf[512];
-	vsnprintf(buf, sizeof(buf), fmt, ap);
-	ilog(LOG_DEBUG, "libbpf: %s", buf);
-	return 0;
-}
+static GHashTable *synced; /* gint64 local ipv4:port -> struct tc_synced */
+static mutex_t synced_lock = MUTEX_STATIC_INIT;
 
 static void re_to_tc_addr(struct rtpengine_tc_addr *o, const struct re_address *in) {
 	memset(o, 0, sizeof(*o));
@@ -125,42 +116,8 @@ static int attach_iface(const char *ifname) {
 		ilog(LOG_ERR, "TC offload: unknown interface '%s'", ifname);
 		return -1;
 	}
-
-	struct bpf_program *prog = bpf_object__find_program_by_name(tc_obj, "rtpengine_tc_ingress");
-	if (!prog) {
-		ilog(LOG_ERR, "TC offload: program rtpengine_tc_ingress not found");
+	if (!tc_bpf_attach(ifindex, ifname))
 		return -1;
-	}
-
-	LIBBPF_OPTS(bpf_tc_hook, hook,
-		.ifindex = ifindex,
-		.attach_point = BPF_TC_INGRESS,
-	);
-	int err = bpf_tc_hook_create(&hook);
-	if (err && err != -EEXIST) {
-		ilog(LOG_ERR, "TC offload: bpf_tc_hook_create(%s): %s", ifname, strerror(-err));
-		return -1;
-	}
-
-	LIBBPF_OPTS(bpf_tc_opts, opts,
-		.handle = RTPE_TC_HANDLE,
-		.priority = RTPE_TC_PRIORITY,
-		.prog_fd = bpf_program__fd(prog),
-	);
-	err = bpf_tc_attach(&hook, &opts);
-	if (err == -EEXIST) {
-		/* Stale filter from a previous run — replace by detach + attach. */
-		LIBBPF_OPTS(bpf_tc_opts, detach_opts,
-			.handle = RTPE_TC_HANDLE,
-			.priority = RTPE_TC_PRIORITY,
-		);
-		bpf_tc_detach(&hook, &detach_opts);
-		err = bpf_tc_attach(&hook, &opts);
-	}
-	if (err) {
-		ilog(LOG_ERR, "TC offload: bpf_tc_attach(%s): %s", ifname, strerror(-err));
-		return -1;
-	}
 
 	g_array_append_val(attached_ifs, ifindex);
 	ilog(LOG_INFO, "TC offload: attached on %s (ifindex %d)", ifname, ifindex);
@@ -170,19 +127,8 @@ static int attach_iface(const char *ifname) {
 static void detach_all(void) {
 	if (!attached_ifs)
 		return;
-	for (guint i = 0; i < attached_ifs->len; i++) {
-		int ifindex = g_array_index(attached_ifs, int, i);
-		LIBBPF_OPTS(bpf_tc_hook, hook,
-			.ifindex = ifindex,
-			.attach_point = BPF_TC_INGRESS,
-		);
-		LIBBPF_OPTS(bpf_tc_opts, opts,
-			.handle = RTPE_TC_HANDLE,
-			.priority = RTPE_TC_PRIORITY,
-		);
-		/* Only detach our filter — do not destroy clsact (may be shared). */
-		bpf_tc_detach(&hook, &opts);
-	}
+	for (guint i = 0; i < attached_ifs->len; i++)
+		tc_bpf_detach(g_array_index(attached_ifs, int, i));
 	g_array_set_size(attached_ifs, 0);
 }
 
@@ -197,34 +143,12 @@ bool tc_offload_init(void) {
 	if (!rtpe_config.tc_offload)
 		return true;
 
-	libbpf_set_print(libbpf_print);
+	if (!tc_bpf_open(default_obj_path()))
+		return false;
 
-	const char *path = default_obj_path();
-	tc_obj = bpf_object__open_file(path, NULL);
-	if (!tc_obj || libbpf_get_error(tc_obj)) {
-		ilog(LOG_ERR, "TC offload: cannot open BPF object '%s': %s",
-				path, strerror(errno));
-		tc_obj = NULL;
-		return false;
-	}
-	int err = bpf_object__load(tc_obj);
-	if (err) {
-		ilog(LOG_ERR, "TC offload: bpf_object__load: %s", strerror(-err));
-		bpf_object__close(tc_obj);
-		tc_obj = NULL;
-		return false;
-	}
-
-	struct bpf_map *map = bpf_object__find_map_by_name(tc_obj, "flows");
-	if (!map) {
-		ilog(LOG_ERR, "TC offload: map 'flows' missing");
-		bpf_object__close(tc_obj);
-		tc_obj = NULL;
-		return false;
-	}
-	flows_fd = bpf_map__fd(map);
 	attached_ifs = g_array_new(false, false, sizeof(int));
 	ifindex_cache = g_hash_table_new(g_direct_hash, g_direct_equal);
+	synced = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, g_free);
 
 	if (!rtpe_config.tc_offload_interfaces || !rtpe_config.tc_offload_interfaces[0]) {
 		ilog(LOG_ERR, "TC offload: --tc-offload-interfaces / "
@@ -271,11 +195,14 @@ void tc_offload_shutdown(void) {
 			ifindex_cache = NULL;
 		}
 	}
-	if (tc_obj) {
-		bpf_object__close(tc_obj);
-		tc_obj = NULL;
+	{
+		LOCK(&synced_lock);
+		if (synced) {
+			g_hash_table_destroy(synced);
+			synced = NULL;
+		}
 	}
-	flows_fd = -1;
+	tc_bpf_close();
 	tc_active = false;
 }
 
@@ -289,25 +216,58 @@ static bool flow_is_plaintext(const struct rtpengine_srtp *dec, const struct rtp
 	return true;
 }
 
-static void flush_flow_stats(struct packet_stream *stream, const struct rtpengine_tc_key *key) {
+static gint64 synced_key(const struct rtpengine_tc_key *key) {
+	return ((gint64) key->local.u.ipv4 << 16) | key->local.port;
+}
+
+static void sync_flow_stats(struct packet_stream *stream, stream_fd *sfd,
+		const struct rtpengine_tc_key *key, bool remove)
+{
 	struct rtpengine_tc_flow flow = {0};
-	if (bpf_map_lookup_elem(flows_fd, key, &flow))
-		return;
-	if (!flow.packets && !flow.bytes)
-		return;
-	if (stream->stats_in) {
-		atomic64_add_na(&stream->stats_in->packets, flow.packets);
-		atomic64_add_na(&stream->stats_in->bytes, flow.bytes);
+	bool found = tc_bpf_flow_lookup(key, &flow);
+	gint64 k = synced_key(key);
+	uint64_t packets = 0, bytes = 0;
+
+	{
+		LOCK(&synced_lock);
+		if (!synced)
+			return;
+		struct tc_synced *s = g_hash_table_lookup(synced, &k);
+		if (found && s && flow.packets > s->packets) {
+			packets = flow.packets - s->packets;
+			bytes = flow.bytes - s->bytes;
+			s->packets = flow.packets;
+			s->bytes = flow.bytes;
+		}
+		if (remove)
+			g_hash_table_remove(synced, &k);
 	}
-	if (stream->selected_sfd && stream->selected_sfd->local_intf
-			&& stream->selected_sfd->local_intf->stats) {
-		atomic64_add_na(&stream->selected_sfd->local_intf->stats->in.packets, flow.packets);
-		atomic64_add_na(&stream->selected_sfd->local_intf->stats->in.bytes, flow.bytes);
+
+	if (!packets)
+		return;
+
+	if (stream->stats_in) {
+		atomic64_add_na(&stream->stats_in->packets, packets);
+		atomic64_add_na(&stream->stats_in->bytes, bytes);
+		atomic64_set_na(&stream->stats_in->last_packet_us, rtpe_now);
+	}
+	if (sfd && sfd->local_intf && sfd->local_intf->stats) {
+		atomic64_add_na(&sfd->local_intf->stats->in.packets, packets);
+		atomic64_add_na(&sfd->local_intf->stats->in.bytes, bytes);
 	}
 }
 
+static void synced_reset(const struct rtpengine_tc_key *key) {
+	LOCK(&synced_lock);
+	if (!synced)
+		return;
+	gint64 *k = g_new(gint64, 1);
+	*k = synced_key(key);
+	g_hash_table_replace(synced, k, g_new0(struct tc_synced, 1));
+}
+
 bool tc_offload_add_stream(struct packet_stream *stream) {
-	if (!tc_active || flows_fd < 0 || !stream || !stream->selected_sfd)
+	if (!tc_active || !stream || !stream->selected_sfd)
 		return false;
 
 	struct call_media *media = stream->media;
@@ -317,8 +277,10 @@ bool tc_offload_add_stream(struct packet_stream *stream) {
 		return false;
 	if (MEDIA_ISSET(media, BLACKHOLE) || MEDIA_ISSET(media, GENERATOR))
 		return false;
+	if (ML_ISSET(media->monologue, BLOCK_MEDIA) || CALL_ISSET(stream->call, BLOCK_MEDIA))
+		return false;
 
-	if (stream->rtp_sinks.length != 1)
+	if (stream->rtp_sinks.length != 1 || stream->rtp_mirrors.length)
 		return false;
 	struct sink_handler *sh = stream->rtp_sinks.head->data;
 	if (!sh || sh->attrs.transcoding || sh->attrs.block_media)
@@ -326,6 +288,14 @@ bool tc_offload_add_stream(struct packet_stream *stream) {
 	struct packet_stream *sink = sh->bundle_sink ? sh->bundle_sink : sh->sink;
 	if (!sink || !sink->selected_sfd || !PS_ISSET(sink, FILLED))
 		return false;
+	/* RTCP muxed on this port must go to the same sink, the TC program cannot demux it. */
+	if (MEDIA_ISSET(media, RTCP_MUX)) {
+		for (__auto_type l = stream->rtcp_sinks.head; l; l = l->next) {
+			struct sink_handler *rsh = l->data;
+			if (rsh->sink != sh->sink)
+				return false;
+		}
+	}
 	if (!sink->endpoint.address.family || !stream->endpoint.address.family)
 		return false;
 
@@ -365,10 +335,9 @@ bool tc_offload_add_stream(struct packet_stream *stream) {
 		return false;
 	}
 
-	if (bpf_map_update_elem(flows_fd, &key, &flow, BPF_ANY)) {
-		ilog(LOG_WARNING, "TC offload: map update failed: %s", strerror(errno));
+	if (!tc_bpf_flow_update(&key, &flow))
 		return false;
-	}
+	synced_reset(&key);
 
 	ilog(LOG_INFO, "TC offload: installed %s -> %s (ifindex %u)",
 			endpoint_print_buf(&stream->selected_sfd->socket.local),
@@ -378,7 +347,7 @@ bool tc_offload_add_stream(struct packet_stream *stream) {
 }
 
 void tc_offload_del_stream(struct packet_stream *stream) {
-	if (!tc_active || flows_fd < 0 || !stream || !stream->selected_sfd)
+	if (!tc_active || !stream || !stream->selected_sfd)
 		return;
 
 	struct re_address local = {0};
@@ -388,10 +357,31 @@ void tc_offload_del_stream(struct packet_stream *stream) {
 
 	struct rtpengine_tc_key key = {0};
 	re_to_tc_addr(&key.local, &local);
-	flush_flow_stats(stream, &key);
-	bpf_map_delete_elem(flows_fd, &key);
+	sync_flow_stats(stream, stream->selected_sfd, &key, true);
+	tc_bpf_flow_delete(&key);
 	ilog(LOG_INFO, "TC offload: removed local %s",
 			endpoint_print_buf(&stream->selected_sfd->socket.local));
+}
+
+void tc_offload_sync_stats(struct packet_stream *stream) {
+	if (!tc_active || !stream)
+		return;
+
+	struct rtpengine_tc_key key = {0};
+	g_autoptr(stream_fd) sfd = NULL;
+	{
+		LOCK(&stream->lock);
+		if (!stream->selected_sfd || !stream->selected_sfd->tc_offloaded)
+			return;
+		sfd = obj_get(stream->selected_sfd);
+	}
+
+	struct re_address local = {0};
+	ep_to_re(&local, &sfd->socket.local);
+	if (local.family != AF_INET)
+		return;
+	re_to_tc_addr(&key.local, &local);
+	sync_flow_stats(stream, sfd, &key, false);
 }
 
 #else
@@ -414,6 +404,10 @@ bool tc_offload_add_stream(struct packet_stream *stream) {
 }
 
 void tc_offload_del_stream(struct packet_stream *stream) {
+	(void) stream;
+}
+
+void tc_offload_sync_stats(struct packet_stream *stream) {
 	(void) stream;
 }
 

@@ -2007,22 +2007,15 @@ static void kernelize(struct packet_stream *stream) {
 
 	if (call->recording != NULL && !selected_recording_method->kernel_support)
 		goto no_kernel;
-	if (!kernel.is_wanted) {
-		if (tc_offload_is_active() && tc_offload_add_stream(stream)) {
-			stream->kernel_time_us = rtpe_now;
-			stream->selected_sfd->kernelized = true;
-			stream->selected_sfd->tc_offloaded = true;
-			return;
-		}
-		goto no_kernel;
+	if (!kernel.is_open && tc_offload_is_active() && tc_offload_add_stream(stream)) {
+		stream->kernel_time_us = rtpe_now;
+		stream->selected_sfd->kernelized = true;
+		stream->selected_sfd->tc_offloaded = true;
+		return;
 	}
+	if (!kernel.is_wanted)
+		goto no_kernel;
 	if (!kernel.is_open) {
-		if (tc_offload_is_active() && tc_offload_add_stream(stream)) {
-			stream->kernel_time_us = rtpe_now;
-			stream->selected_sfd->kernelized = true;
-			stream->selected_sfd->tc_offloaded = true;
-			return;
-		}
 		ilog(LOG_WARNING, "No support for kernel packet forwarding available "
 				"(interface to kernel module not open)");
 		goto no_kernel;

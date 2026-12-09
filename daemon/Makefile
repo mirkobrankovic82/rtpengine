@@ -42,17 +42,9 @@ ifeq ($(without_nftables),yes)
 CFLAGS += -DWITHOUT_NFTABLES
 endif
 
-# TC/eBPF offload (Linux + libbpf). Override with with_tc_offload=yes|no
-ifeq ($(with_tc_offload),)
-  ifeq ($(shell uname -s),Linux)
-    ifeq ($(shell pkg-config --exists libbpf && echo yes),yes)
-      with_tc_offload := yes
-    endif
-  endif
-endif
 ifeq ($(with_tc_offload),yes)
-CFLAGS += -DHAVE_TC_OFFLOAD $(shell pkg-config --cflags libbpf)
-LDLIBS += $(shell pkg-config --libs libbpf)
+CFLAGS += $(CFLAGS_LIBBPF)
+LDLIBS += $(LDLIBS_LIBBPF)
 endif
 
 ### compile time options:
@@ -110,6 +102,9 @@ SRCS := main.c kernel.c helpers.c control_tcp.c call.c control_udp.c redis.c red
 		common.c tc_offload.c
 ifneq ($(without_nftables),yes)
 SRCS += nftables.c
+endif
+ifeq ($(with_tc_offload),yes)
+SRCS += tc_bpf.c
 endif
 
 LIBSRCS := loglib.c auxlib.c rtplib.c str.c socket.c streambuf.c ssllib.c dtmflib.c mix_buffer.c poller.c \

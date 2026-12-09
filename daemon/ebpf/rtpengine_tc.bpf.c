@@ -104,14 +104,16 @@ static __always_inline int ipv4_replace(struct __sk_buff *skb, __u32 l3_off, __u
 	/* IPv4 UDP checksum 0 means "not used" — do not invent a checksum. */
 	if (udp_check) {
 		if (bpf_l4_csum_replace(skb, l4_off + offsetof(struct udphdr, check), old_saddr, new_saddr,
-				BPF_F_PSEUDO_HDR | 4) < 0)
+				BPF_F_PSEUDO_HDR | BPF_F_MARK_MANGLED_0 | 4) < 0)
 			return -1;
 		if (bpf_l4_csum_replace(skb, l4_off + offsetof(struct udphdr, check), old_daddr, new_daddr,
-				BPF_F_PSEUDO_HDR | 4) < 0)
+				BPF_F_PSEUDO_HDR | BPF_F_MARK_MANGLED_0 | 4) < 0)
 			return -1;
-		if (bpf_l4_csum_replace(skb, l4_off + offsetof(struct udphdr, check), old_sport, new_sport, 2) < 0)
+		if (bpf_l4_csum_replace(skb, l4_off + offsetof(struct udphdr, check), old_sport, new_sport,
+				BPF_F_MARK_MANGLED_0 | 2) < 0)
 			return -1;
-		if (bpf_l4_csum_replace(skb, l4_off + offsetof(struct udphdr, check), old_dport, new_dport, 2) < 0)
+		if (bpf_l4_csum_replace(skb, l4_off + offsetof(struct udphdr, check), old_dport, new_dport,
+				BPF_F_MARK_MANGLED_0 | 2) < 0)
 			return -1;
 	}
 	return 0;
